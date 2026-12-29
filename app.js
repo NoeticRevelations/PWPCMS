@@ -3560,7 +3560,14 @@ const TEMPLATE_FIELD_TYPES = [
  * becomes — so a one-word choice can paste a whole paragraph.
  */
 function templateOption(field, opt) {
-  const raw = typeof opt === 'string' ? opt : String((opt && (opt.label ?? opt.value)) ?? '');
+  // Imported Modal Forms options carry { label, value }: short label in the
+  // form, full sentence in the letter. Handmade options use "Label | value".
+  if (opt && typeof opt === 'object') {
+    const label = String(opt.label ?? opt.value ?? '');
+    const value = String(opt.value ?? opt.label ?? '');
+    return { label: label || value, value: value || label };
+  }
+  const raw = typeof opt === 'string' ? opt : String(opt ?? '');
   const cut = raw.indexOf('|');
   if (cut < 0) return { label: raw, value: raw };
   const label = raw.slice(0, cut).trim();
@@ -3592,6 +3599,52 @@ function templateDepActive(srcValue, dep) {
   const v = String(srcValue == null ? '' : srcValue);
   if (dep.type === 'contains') return !!dep.value && v.includes(dep.value);
   return v === String(dep.value == null ? '' : dep.value).trim();
+}
+
+/**
+ * PHQ-9 (0–27) and GAD-7 (0–21) severity bands. When a letter form has a
+ * score field and its category dropdown, entering the score picks the band:
+ *   0–4 minimal · 5–9 mild · 10–14 moderate · 15–19 moderately severe · 20+ severe
+ */
+const TEMPLATE_SCORE_RULES = [
+  { score: /^phq9score$/, category: 'phq9category', max: 27, bands: [
+    [4, ['healthy', 'minimal', 'none', 'noneminimal', 'minimalnone']],
+    [9, ['mild']],
+    [14, ['moderate']],
+    [19, ['moderatesevere', 'moderatelyservere', 'moderatelysevere']],
+    [27, ['severe']],
+  ] },
+  { score: /^gad7score$/, category: 'gad7category', max: 21, bands: [
+    [4, ['healthy', 'minimal', 'none', 'noneminimal', 'minimalnone']],
+    [9, ['mild']],
+    [14, ['moderate']],
+    [21, ['severe']],
+  ] },
+];
+
+const templateKeyFold = (key) => String(key || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+
+/** Find the dropdown option matching the score's severity band, or null. */
+function scoreCategoryOption(scoreRaw, rule, categorySelect) {
+  const text = String(scoreRaw == null ? '' : scoreRaw).trim();
+  if (!text) return null;
+  const score = Number(text);
+  if (!Number.isFinite(score) || score < 0 || score > rule.max) return null;
+  const band = rule.bands.find(([ceiling]) => score <= ceiling);
+  if (!band) return null;
+  const aliases = band[1];
+  const opts = [...(categorySelect ? categorySelect.options : [])];
+  for (const alias of aliases) {
+    const exact = opts.find((o) => templateKeyFold(o.value) === alias
+      || templateKeyFold(o.textContent) === alias);
+    if (exact) return exact.value;
+  }
+  for (const alias of aliases) {
+    const loose = opts.find((o) => templateKeyFold(o.value).includes(alias)
+      || templateKeyFold(o.textContent).includes(alias));
+    if (loose) return loose.value;
+  }
+  return null;
 }
 
 /** Placeholders the app can fill in without the form. */
@@ -3842,7 +3895,13 @@ function openTemplateRun(templateId, patientId = null, givenValues = null, needs
       inner = `<input id="${id}" type="text" value="${esc(val)}" placeholder="${esc(field.placeholder || '')}"${req} />`;
     }
     const depSrc = field.dep ? (template.fields || []).find((f) => f.key === field.dep.key) : null;
-    const hint = depSrc ? `<span class="tpl-run__dep-hint">shown depending on “${esc(depSrc.label || depSrc.key)}”</span>` : '';
+    const hints = [];
+    if (depSrc) hints.push(`shown depending on “${esc(depSrc.label || depSrc.key)}”`);
+    const scoreRule = TEMPLATE_SCORE_RULES.find((r) => templateKeyFold(field.key).match(r.score));
+    if (scoreRule && (template.fields || []).some((f) => templateKeyFold(f.key) === scoreRule.category)) {
+      hints.push('category fills automatically');
+    }
+    const hint = hints.length ? `<span class="tpl-run__dep-hint">${hints.join(' · ')}</span>` : '';
     return `<label id="tpl-cell-${esc(field.key)}" class="${field.type === 'textarea' ? 'task-form__wide' : ''}">${label}${inner}${hint}</label>`;
   }).join('');
 
@@ -3886,6 +3945,26 @@ function openTemplateRun(templateId, patientId = null, givenValues = null, needs
     if (src) src.addEventListener('change', syncDeps);
   });
   syncDeps();
+
+  // Entering a PHQ-9 or GAD-7 score selects its severity category for you.
+  for (const rule of TEMPLATE_SCORE_RULES) {
+    const scoreField = (template.fields || []).find((f) => templateKeyFold(f.key).match(rule.score));
+    const catField = (template.fields || []).find((f) => templateKeyFold(f.key) === rule.category);
+    if (!scoreField || !catField) continue;
+    const scoreEl = document.getElementById(`tpl-f-${scoreField.key}`);
+    const catEl = document.getElementById(`tpl-f-${catField.key}`);
+    if (!scoreEl || !catEl || catEl.tagName !== 'SELECT') continue;
+    const syncCategory = () => {
+      const value = scoreCategoryOption(scoreEl.value, rule, catEl);
+      if (value != null && catEl.value !== value) {
+        catEl.value = value;
+        catEl.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    };
+    scoreEl.addEventListener('input', syncCategory);
+    scoreEl.addEventListener('change', syncCategory);
+    syncCategory();
+  }
 
   if (needsFocus) {
     const el = document.getElementById(needsFocus);
